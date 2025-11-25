@@ -3,159 +3,150 @@ import faiss
 import pickle
 import numpy as np
 from sentence_transformers import SentenceTransformer
-from dotenv import load_dotenv
-import os
-from openai import OpenAI
+import subprocess
 from pathlib import Path
 import textwrap
 
-# ------------------------ CONFIG ------------------------
+# ---------------- CONFIG ----------------
 DATA_DIR = Path("rag_data")
+PDF_PATH = "/mnt/data/3. FYP-Handbook-2023.pdf"
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
 TOP_K = 5
 THRESHOLD = 0.25
 
-# ------------------------ LOAD SYSTEM -------------------
-@st.cache_resource
-def load_index_and_model():
-    idx_path = DATA_DIR / "faiss.index"
-    meta_path = DATA_DIR / "meta.pkl"
+DEFAULT_MODEL = "llama3.2:1b"
+MODEL_OPTIONS = ["llama3.2:1b", "tinyllama", "phi3.5-mini"]
 
-    if not idx_path.exists() or not meta_path.exists():
-        st.error("FAISS index or meta.pkl not found. Run ingest.py first.")
+
+# ---------------- LOAD SYSTEM ----------------
+@st.cache_resource
+def load_system():
+    idx = DATA_DIR / "faiss.index"
+    meta = DATA_DIR / "meta.pkl"
+
+    if not idx.exists() or not meta.exists():
+        st.error("Missing FAISS index. Run ingest.py first.")
         st.stop()
 
-    index = faiss.read_index(str(idx_path))
+    index = faiss.read_index(str(idx))
+    meta_data = pickle.load(open(meta, "rb"))
+    chunks = meta_data["chunks"]
 
-    with open(meta_path, "rb") as f:
-        meta = pickle.load(f)
+    embedder = SentenceTransformer(EMBED_MODEL, device="cpu")
 
-    chunks = meta["chunks"]
-    model = SentenceTransformer(EMBED_MODEL)
-
-    return index, chunks, model
+    return index, chunks, embedder
 
 
-# ------------------------ RETRIEVAL ----------------------
-def retrieve_chunks(question, index, chunks, model, top_k=TOP_K):
-    q_emb = model.encode([question], convert_to_numpy=True)
-    q_emb = q_emb / (np.linalg.norm(q_emb, axis=1, keepdims=True) + 1e-10)
-    q_emb = q_emb.astype(np.float32)
+# ---------------- RETRIEVAL ----------------
+def retrieve_chunks(question, index, chunks, embedder):
+    qemb = embedder.encode([question], convert_to_numpy=True)
+    qemb = qemb / (np.linalg.norm(qemb, axis=1, keepdims=True) + 1e-10)
+    qemb = qemb.astype(np.float32)
 
-    distances, indices = index.search(q_emb, top_k)
+    distances, idxs = index.search(qemb, TOP_K)
 
-    retrieved = []
-    for rank, idx in enumerate(indices[0]):
-        if idx < 0 or idx >= len(chunks):
+    out = []
+    for rank, ix in enumerate(idxs[0]):
+        if ix < 0 or ix >= len(chunks):
             continue
-        score = float(distances[0][rank])
-        retrieved.append({
+        out.append({
             "rank": rank + 1,
-            "page": chunks[idx]["page"],
-            "chunk_id": chunks[idx]["chunk_id"],
-            "section_hint": chunks[idx].get("section_hint", ""),
-            "text": chunks[idx]["text"],
-            "score": score
+            "score": float(distances[0][rank]),
+            "page": chunks[ix]["page"],
+            "section": chunks[ix].get("section_hint", ""),
+            "text": chunks[ix]["text"],
         })
-    return retrieved
+    return out
 
 
-# ------------------------ PROMPT BUILDING ----------------
+# ---------------- PROMPT ----------------
 def build_prompt(question, retrieved):
-    context_parts = []
-    for item in retrieved:
-        header = f"[From p.{item['page']} | {item['chunk_id']} | {item['section_hint']}]"
-        context_parts.append(header + "\n" + item["text"])
 
-    context_text = "\n\n".join(context_parts)
+    contexts = []
+    for r in retrieved:
+        header = f"[p.{r['page']} — {r['section']}]"
+        contexts.append(header + "\n" + r["text"])
 
-    prompt = textwrap.dedent(f"""
-    You are a handbook assistant. Answer ONLY from the context.
-    Cite page numbers like "(p. X)". If unsure, say "I don't have that in the handbook."
+    context_text = "\n\n".join(contexts)
 
-    Question: {question}
-
-    Context:
-    {context_text}
-
-    Provide grounded answers with page citations.
-    """).strip()
+    prompt = (
+        "You are the FAST-NUCES FYP Handbook Assistant.\n"
+        "You answer ONLY from the provided context. Use citations like (p. X).\n"
+        "If the information is missing, reply: \"I don't have that in the handbook.\"\n\n"
+        f"Question: {question}\n\n"
+        f"Context:\n{context_text}\n\n"
+        "Give a concise, clear academic answer with page citations."
+    )
 
     return prompt
 
 
-# ------------------------ OPENAI CALL ---------------------
-def call_openai(prompt):
-    load_dotenv()
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        st.error("OPENAI_API_KEY missing in .env")
-        st.stop()
-
-    client = OpenAI(api_key=api_key)
-
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        temperature=0.2,
-        max_tokens=400,
-        messages=[
-            {"role": "system", "content": "You answer ONLY from the provided context."},
-            {"role": "user", "content": prompt}
-        ]
+# ---------------- OLLAMA CALL ----------------
+def call_ollama(prompt, model):
+    p = subprocess.run(
+        ["ollama", "run", model],
+        input=prompt.encode(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE
     )
 
-    return response.choices[0].message.content
+    if p.returncode != 0:
+        return "Error: " + p.stderr.decode()
+
+    return p.stdout.decode()
 
 
-# ------------------------ STREAMLIT UI --------------------
+# ---------------- SIMPLE UI ----------------
 def main():
-    st.title("📘 FAST-NUCES FYP Handbook Assistant (RAG)")
-    st.caption("Built with FAISS + MiniLM + GPT-4o-mini")
 
-    index, chunks, model = load_index_and_model()
+    st.set_page_config(page_title="FYP Handbook Assistant", layout="wide")
 
-    question = st.text_input("Ask a question about the FYP Handbook:")
+    st.title("📘 FAST-NUCES FYP Handbook Assistant")
+    st.caption(f"Knowledge Base: {PDF_PATH}")
 
-    debug = st.checkbox("Show debug info (retrieved chunks)")
+    index, chunks, embedder = load_system()
+
+    # Sidebar
+    with st.sidebar:
+        st.header("Settings")
+        model = st.selectbox("Ollama Model", MODEL_OPTIONS, index=0)
+        st.write("---")
+        st.write(f"Top-k Retrieval: {TOP_K}")
+        st.write(f"Similarity Threshold: {THRESHOLD}")
+        st.write("---")
+
+    st.subheader("Ask a Question")
+    question = st.text_input("Type your question about the FYP Handbook:", "")
 
     if st.button("Ask"):
-        if not question.strip():
+        if question.strip() == "":
             st.warning("Please enter a question.")
             return
 
-        st.info("Retrieving relevant handbook sections...")
-
-        retrieved = retrieve_chunks(question, index, chunks, model)
+        # Retrieve
+        retrieved = retrieve_chunks(question, index, chunks, embedder)
 
         if not retrieved or all(r["score"] < THRESHOLD for r in retrieved):
             st.error("I don't have that in the handbook.")
             return
 
-        # Filter by threshold
-        filtered = [r for r in retrieved if r["score"] >= THRESHOLD]
-        if not filtered:
-            filtered = [retrieved[0]]  # fallback to best one
+        filtered = [r for r in retrieved if r["score"] >= THRESHOLD] or [retrieved[0]]
 
-        # Debug block
-        if debug:
-            with st.expander("🔍 Retrieved Chunks (Debug)"):
-                for r in retrieved:
-                    st.write(f"**Rank {r['rank']}** | Page {r['page']} | Score: {r['score']:.3f}")
-                    st.write(r["text"][:500] + "...")
-
-        # Build prompt + call OpenAI
-        st.info("Generating answer with GPT-4o-mini...")
+        # Build prompt
         prompt = build_prompt(question, filtered)
-        answer = call_openai(prompt)
+
+        # Answer
+        with st.spinner("Generating answer..."):
+            answer = call_ollama(prompt, model)
 
         st.subheader("📄 Answer")
         st.write(answer)
 
         # Sources
-        with st.expander("📚 Sources (Page References)"):
-            pages = sorted({item["page"] for item in filtered})
-            for p in pages:
-                st.write(f"- Page **{p}**")
+        st.subheader("📚 Sources (Pages)")
+        pages = sorted({r["page"] for r in filtered})
+        st.write(", ".join([f"p.{p}" for p in pages]))
 
 
 if __name__ == "__main__":

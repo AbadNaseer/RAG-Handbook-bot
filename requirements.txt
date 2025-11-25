@@ -1,7 +1,7 @@
 pdfplumber
 sentence-transformers
-onnxruntime
-faiss-cpu==1.7.4
+torch
+faiss-cpu
 numpy
 python-dotenv
 openai
